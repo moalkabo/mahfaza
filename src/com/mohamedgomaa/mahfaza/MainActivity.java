@@ -4,12 +4,12 @@ import java.io.*;import java.net.*;import java.nio.charset.StandardCharsets;impo
 import javax.crypto.*;import javax.crypto.spec.*;
 import org.json.*;
 public class MainActivity extends Activity{
- static final int REQ_IMPORT=1,REQ_BACKUP=2,REQ_RESTORE_BK=3;
- SharedPreferences sp; String expr="",pin=""; boolean vaultOpen=false; TextView display,sub; File vaultDir; JSONArray items=new JSONArray(); String album="الكل"; ExecutorService ex=Executors.newSingleThreadExecutor();
+ static final int REQ_IMPORT=1,REQ_BACKUP=2,REQ_RESTORE_BK=3,REQ_DELETE=4,REQ_PERM=10;
+ SharedPreferences sp; String expr="",pin=""; boolean vaultOpen=false; TextView display,sub; File vaultDir; JSONArray items=new JSONArray(); String album="الكل"; boolean suppressLock=false; List<Uri> pendingDelete=new ArrayList<>(); Set<String> selected=new HashSet<>(); Map<String,String[]> galleryMeta=new HashMap<>(); Button hideBtn; ExecutorService ex=Executors.newSingleThreadExecutor();
  int GREEN=0xFF0B3D2E,GOLD=0xFFC9A227,CREAM=0xFFF7F1E3,DARK=0xFF17211C;
  protected void onCreate(Bundle b){super.onCreate(b);sp=getSharedPreferences("m",0);vaultDir=new File(getFilesDir(),"vault");vaultDir.mkdirs();loadMeta();showCalc();
   new Thread(()->checkUpdate(false)).start();}
- protected void onPause(){super.onPause();if(vaultOpen&&sp.getBoolean("autolock",true)){vaultOpen=false;pin="";showCalc();}}
+ protected void onPause(){super.onPause();if(vaultOpen&&!suppressLock&&sp.getBoolean("autolock",true)){vaultOpen=false;pin="";showCalc();}}
  int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
  TextView tv(String s,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT_BOLD);t.setPadding(dp(8),dp(6),dp(8),dp(6));return t;}
  Button btn(String s,int bg,int fg){Button b=new Button(this);b.setText(s);b.setTextColor(fg);b.setTextSize(16);b.setAllCaps(false);android.graphics.drawable.GradientDrawable d=new android.graphics.drawable.GradientDrawable();d.setColor(bg);d.setCornerRadius(dp(14));b.setBackground(d);LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,dp(54));p.setMargins(dp(4),dp(4),dp(4),dp(4));b.setLayoutParams(p);return b;}
@@ -61,6 +61,13 @@ public class MainActivity extends Activity{
  String makeSalt(){byte[] s=new byte[16];new SecureRandom().nextBytes(s);String v=Base64.getEncoder().encodeToString(s);sp.edit().putString("salt",v).apply();return v;}
  byte[] crypt(byte[] in,boolean enc,String p)throws Exception{Cipher c=Cipher.getInstance("AES/GCM/NoPadding");if(enc){byte[] iv=new byte[12];new SecureRandom().nextBytes(iv);c.init(Cipher.ENCRYPT_MODE,keyFor(p),new GCMParameterSpec(128,iv));byte[] out=c.doFinal(in);byte[] r=new byte[12+out.length];System.arraycopy(iv,0,r,0,12);System.arraycopy(out,0,r,12,out.length);return r;}
   c.init(Cipher.DECRYPT_MODE,keyFor(p),new GCMParameterSpec(128,Arrays.copyOf(in,12)));return c.doFinal(in,12,in.length-12);}
+
+ // streaming format M2: chunks [int len][iv+ct]
+ void encryptStream(InputStream in,File out,String p)throws Exception{try(OutputStream o=new BufferedOutputStream(new FileOutputStream(out))){o.write(new byte[]{'M','2'});byte[] buf=new byte[1048576];int n;while((n=in.read(buf))>0){byte[] chunk=Arrays.copyOf(buf,n);byte[] enc=crypt(chunk,true,p);o.write((enc.length>>>24)&255);o.write((enc.length>>>16)&255);o.write((enc.length>>>8)&255);o.write(enc.length&255);o.write(enc);}}}
+ boolean isM2(File f){try(InputStream i=new FileInputStream(f)){return i.read()=='M'&&i.read()=='2';}catch(Exception e){return false;}}
+ void decryptTo(File f,File out,String p)throws Exception{if(!isM2(f)){writeAll(out,crypt(readAll(f),false,p));return;}
+  try(InputStream i=new BufferedInputStream(new FileInputStream(f));OutputStream o=new BufferedOutputStream(new FileOutputStream(out))){i.read();i.read();int b;while((b=i.read())>=0){int len=(b<<24)|(i.read()<<16)|(i.read()<<8)|i.read();byte[] enc=new byte[len];int got=0;while(got<len){int n=i.read(enc,got,len-got);if(n<0)throw new IOException("ملف ناقص");got+=n;}o.write(crypt(enc,false,p));}}}
+ byte[] decryptAuto(File f,String p)throws Exception{if(!isM2(f))return crypt(readAll(f),false,p);File t=new File(getCacheDir(),"dec.tmp");decryptTo(f,t,p);byte[] r=readAll(t);t.delete();return r;}
  void loadMeta(){try{File f=new File(vaultDir,"meta.json");if(f.exists())items=new JSONArray(new String(readAll(f),StandardCharsets.UTF_8));}catch(Exception e){items=new JSONArray();}}
  void saveMeta(){try{writeAll(new File(vaultDir,"meta.json"),items.toString().getBytes(StandardCharsets.UTF_8));}catch(Exception e){}}
  byte[] readAll(File f)throws Exception{ByteArrayOutputStream o=new ByteArrayOutputStream();try(InputStream i=new FileInputStream(f)){byte[] b=new byte[65536];int n;while((n=i.read(b))>0)o.write(b,0,n);}return o.toByteArray();}
@@ -70,7 +77,7 @@ public class MainActivity extends Activity{
   root.addView(tv("🔐 محفظة خاصة",26,GREEN,true));
   long total=0;for(int i=0;i<items.length();i++)total+=items.optJSONObject(i).optLong("size");
   root.addView(tv(items.length()+" عنصر • "+(total/1048576.0>1?String.format("%.1f ميجا",total/1048576.0):(total/1024)+" كيلوبايت")+" • مشفرة داخل التطبيق",14,0xFF5A6B5E,false));
-  Button imp=btn("➕ إخفاء صور وفيديوهات من المعرض",GREEN,Color.WHITE);imp.setOnClickListener(v->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"image/*","video/*"});i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,REQ_IMPORT);});root.addView(imp);
+  Button imp=btn("➕ إخفاء صور وفيديوهات من المعرض",GREEN,Color.WHITE);imp.setOnClickListener(v->requestGallery());root.addView(imp);
   // albums
   Set<String> albums=new TreeSet<>();albums.add("الكل");for(int i=0;i<items.length();i++)albums.add(items.optJSONObject(i).optString("album","عام"));
   HorizontalScrollView hs=new HorizontalScrollView(this);LinearLayout ar=new LinearLayout(this);
@@ -83,7 +90,7 @@ public class MainActivity extends Activity{
    ImageView iv=new ImageView(this);iv.setLayoutParams(new LinearLayout.LayoutParams(dp(105),dp(105)));iv.setScaleType(ImageView.ScaleType.CENTER_CROP);iv.setBackgroundColor(0xFFDCE5DC);
    boolean video=o.optString("type").startsWith("video");
    if(video)iv.setImageResource(android.R.drawable.ic_media_play);
-   else ex.execute(()->{try{byte[] raw=crypt(readAll(new File(vaultDir,o.optString("file"))),false,pin);Bitmap bm=BitmapFactory.decodeByteArray(raw,0,raw.length);if(bm!=null){Bitmap th=Bitmap.createScaledBitmap(bm,240,240,true);runOnUiThread(()->iv.setImageBitmap(th));}}catch(Exception e){}});
+   else ex.execute(()->{try{byte[] raw=decryptAuto(new File(vaultDir,o.optString("file")),pin);Bitmap bm=BitmapFactory.decodeByteArray(raw,0,raw.length);if(bm!=null){Bitmap th=Bitmap.createScaledBitmap(bm,240,240,true);runOnUiThread(()->iv.setImageBitmap(th));}}catch(Exception e){}});
    cell.addView(iv);TextView nm=tv((video?"🎬 ":"🖼 ")+o.optString("name"),11,DARK,false);nm.setMaxLines(1);nm.setEllipsize(TextUtils.TruncateAt.END);cell.addView(nm);
    final int idx=i;cell.setOnClickListener(v->itemMenu(idx));grid.addView(cell);}
   if(items.length()==0)root.addView(tv("الخزنة فارغة. اضغط «إخفاء صور وفيديوهات» واختر من المعرض، وستُنقل وتُشفّر هنا وتختفي من المعرض.",15,0xFF5A6B5E,false));
@@ -98,11 +105,11 @@ public class MainActivity extends Activity{
    if(w==0)openItem(o);else if(w==1)restore(o);else if(w==2)inputDialog("نقل لألبوم","اسم الألبوم",s->{try{o.put("album",s);saveMeta();showVault();}catch(Exception e){}});
    else new AlertDialog.Builder(this).setTitle("حذف نهائي؟").setMessage("لن يمكن استرجاعه.").setPositiveButton("احذف",(x,y)->{new File(vaultDir,o.optString("file")).delete();items.remove(idx);saveMeta();showVault();}).setNegativeButton("إلغاء",null).show();
   }).show();}
- void openItem(JSONObject o){ex.execute(()->{try{byte[] raw=crypt(readAll(new File(vaultDir,o.optString("file"))),false,pin);
+ void openItem(JSONObject o){ex.execute(()->{try{byte[] raw=decryptAuto(new File(vaultDir,o.optString("file")),pin);
    if(o.optString("type").startsWith("video")){File tmp=new File(getCacheDir(),"play.mp4");writeAll(tmp,raw);runOnUiThread(()->{LinearLayout root=col();root.setBackgroundColor(Color.BLACK);VideoView vv=new VideoView(this);vv.setVideoPath(tmp.getAbsolutePath());vv.setLayoutParams(new LinearLayout.LayoutParams(-1,0,1));MediaController mc=new MediaController(this);mc.setAnchorView(vv);vv.setMediaController(mc);root.addView(vv);Button back=btn("رجوع",GOLD,DARK);back.setOnClickListener(v->{tmp.delete();showVault();});root.addView(back);setContentView(root);vv.start();});}
    else{Bitmap bm=BitmapFactory.decodeByteArray(raw,0,raw.length);runOnUiThread(()->{LinearLayout root=col();root.setBackgroundColor(Color.BLACK);ImageView iv=new ImageView(this);iv.setImageBitmap(bm);iv.setLayoutParams(new LinearLayout.LayoutParams(-1,0,1));iv.setScaleType(ImageView.ScaleType.FIT_CENTER);root.addView(iv);Button back=btn("رجوع",GOLD,DARK);back.setOnClickListener(v->showVault());root.addView(back);setContentView(root);});}
   }catch(Exception e){runOnUiThread(()->toast("تعذر الفتح: "+e.getMessage()));}});}
- void restore(JSONObject o){ex.execute(()->{try{byte[] raw=crypt(readAll(new File(vaultDir,o.optString("file"))),false,pin);
+ void restore(JSONObject o){ex.execute(()->{try{byte[] raw=decryptAuto(new File(vaultDir,o.optString("file")),pin);
    ContentValues cv=new ContentValues();cv.put(MediaStore.MediaColumns.DISPLAY_NAME,o.optString("name"));cv.put(MediaStore.MediaColumns.MIME_TYPE,o.optString("type"));
    boolean video=o.optString("type").startsWith("video");cv.put(MediaStore.MediaColumns.RELATIVE_PATH,video?Environment.DIRECTORY_MOVIES+"/محفظة خاصة":Environment.DIRECTORY_PICTURES+"/محفظة خاصة");
    Uri uri=getContentResolver().insert(video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cv);
@@ -118,16 +125,77 @@ public class MainActivity extends Activity{
   root.addView(tv("سجل المحاولات الخاطئة:\n"+(sp.getString("faillog","").isEmpty()?"لا شيء":sp.getString("faillog","")),13,DARK,false));
   root.addView(tv("تنبيه مهم: لو نسيت الرقم السري أو مسحت التطبيق من غير نسخة احتياطية، الملفات المشفرة لا يمكن استرجاعها. الاستيراد ينقل الملف ويحذف الأصل من المعرض قدر ما يسمح أندرويد.",13,0xFF8B2E2E,false));
   Button back=btn("رجوع للخزنة",GREEN,Color.WHITE);back.setOnClickListener(v->showVault());root.addView(back);
-  root.addView(tv("محفظة خاصة 1.0 • صنع بواسطة محمد جمعة",12,0xFF8A978D,false));setContentView(sv);}
+  root.addView(tv("محفظة خاصة 2.0 • صنع بواسطة محمد جمعة",12,0xFF8A978D,false));setContentView(sv);}
  void fingerprint(){try{BiometricPrompt bp=new BiometricPrompt.Builder(this).setTitle("بصمة الإصبع").setSubtitle("تفعيل فتح الخزنة بالبصمة").setNegativeButton("إلغاء",getMainExecutor(),(d,w)->{}).build();
   bp.authenticate(new CancellationSignal(),getMainExecutor(),new BiometricPrompt.AuthenticationCallback(){public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r){sp.edit().putBoolean("bio",true).apply();toast("اتفعّلت البصمة ✅");settings();}
    public void onAuthenticationError(int c,CharSequence m){toast("البصمة: "+m);}});}catch(Exception e){toast("البصمة غير متاحة على هذا الهاتف");}}
- void changePin(String np){ex.execute(()->{try{for(int i=0;i<items.length();i++){JSONObject o=items.optJSONObject(i);File f=new File(vaultDir,o.optString("file"));byte[] raw=crypt(readAll(f),false,pin);writeAll(f,crypt(raw,true,np));}
+ void changePin(String np){ex.execute(()->{try{for(int i=0;i<items.length();i++){JSONObject o=items.optJSONObject(i);File f=new File(vaultDir,o.optString("file"));File t=new File(getCacheDir(),"re.tmp");decryptTo(f,t,pin);File nf=new File(vaultDir,o.optString("file")+".new");try(InputStream in=new FileInputStream(t)){encryptStream(in,nf,np);}t.delete();f.delete();nf.renameTo(f);}
    pin=np;setPin(np);runOnUiThread(()->toast("اتغيّر الرقم السري ✅"));}catch(Exception e){runOnUiThread(()->toast("تعذر التغيير"));}});}
  // ---------- Import / backup ----------
- protected void onActivityResult(int req,int res,Intent data){super.onActivityResult(req,res,data);if(res!=RESULT_OK||data==null)return;
+
+ // ---------- Gallery picker (MediaStore, deletable URIs) ----------
+ void requestGallery(){List<String> need=new ArrayList<>();
+  if(Build.VERSION.SDK_INT>=33){if(checkSelfPermission(android.Manifest.permission.READ_MEDIA_IMAGES)!=0)need.add(android.Manifest.permission.READ_MEDIA_IMAGES);
+   if(checkSelfPermission(android.Manifest.permission.READ_MEDIA_VIDEO)!=0)need.add(android.Manifest.permission.READ_MEDIA_VIDEO);}
+  else if(checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)!=0)need.add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
+  if(need.isEmpty())showGallery();else{suppressLock=true;requestPermissions(need.toArray(new String[0]),REQ_PERM);}}
+ public void onRequestPermissionsResult(int req,String[] perms,int[] res){super.onRequestPermissionsResult(req,perms,res);suppressLock=false;
+  if(req==REQ_PERM){boolean ok=res.length>0;for(int r:res)if(r!=0)ok=false;
+   if(ok)showGallery();else new AlertDialog.Builder(this).setTitle("محتاج إذن المعرض").setMessage("من غير إذن الصور والفيديوهات التطبيق مش هيشوف المعرض ولا يقدر يخفي حاجة. فعّل الإذن من إعدادات التطبيق ثم حاول تاني.").setPositiveButton("فتح الإعدادات",(d,w)->{suppressLock=true;startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+getPackageName())));}).setNegativeButton("إلغاء",null).show();}}
+ void showGallery(){selected.clear();galleryMeta.clear();
+  ScrollView sv=new ScrollView(this);LinearLayout root=col();sv.addView(root);
+  root.addView(tv("اختر الصور والفيديوهات للإخفاء",22,GREEN,true));
+  root.addView(tv("اضغط على العنصر لتحديده، ثم «إخفاء المحدد». هيتنقل مشفراً للخزنة، وأندرويد هيطلب موافقتك على حذف الأصل من المعرض.",13,0xFF5A6B5E,false));
+  hideBtn=btn("إخفاء المحدد (0)",GREEN,Color.WHITE);hideBtn.setOnClickListener(v->{if(selected.isEmpty())toast("اختر صورة أو فيديو الأول");else importSelected();});root.addView(hideBtn);
+  GridLayout grid=new GridLayout(this);grid.setColumnCount(3);root.addView(grid);
+  Button back=btn("رجوع للخزنة",Color.WHITE,GREEN);back.setOnClickListener(v->showVault());root.addView(back);
+  setContentView(sv);
+  ex.execute(()->{List<Object[]> rows=new ArrayList<>();
+   for(boolean video:new boolean[]{false,true}){Uri base=video?MediaStore.Video.Media.EXTERNAL_CONTENT_URI:MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+    String[] proj={MediaStore.MediaColumns._ID,MediaStore.MediaColumns.DISPLAY_NAME,MediaStore.MediaColumns.MIME_TYPE,MediaStore.MediaColumns.SIZE,MediaStore.MediaColumns.DATE_ADDED};
+    try(Cursor c=getContentResolver().query(base,proj,null,null,MediaStore.MediaColumns.DATE_ADDED+" DESC")){int shown=0;
+     while(c!=null&&c.moveToNext()&&shown<400){long id=c.getLong(0);Uri u=ContentUris.withAppendedId(base,id);
+      rows.add(new Object[]{u,c.getString(1),c.getString(2),c.getLong(3),c.getLong(4),video});shown++;}}catch(Exception e){}}
+   Collections.sort(rows,(a,b)->Long.compare((Long)b[4],(Long)a[4]));
+   runOnUiThread(()->{if(rows.isEmpty())root.addView(tv("المعرض فاضي أو الإذن مش مفعّل. اتأكد من إذن الصور والفيديوهات في إعدادات التطبيق.",15,0xFF8B2E2E,false));
+    for(Object[] r:rows){Uri u=(Uri)r[0];String name=r[1]==null?"ملف":(String)r[1];String type=r[2]==null?((Boolean)r[5]?"video/*":"image/*"):(String)r[2];
+     galleryMeta.put(u.toString(),new String[]{name,type,String.valueOf(r[3])});
+     LinearLayout cell=new LinearLayout(this);cell.setOrientation(1);cell.setPadding(dp(3),dp(3),dp(3),dp(3));
+     ImageView iv=new ImageView(this);iv.setLayoutParams(new LinearLayout.LayoutParams(dp(105),dp(105)));iv.setScaleType(ImageView.ScaleType.CENTER_CROP);iv.setBackgroundColor(0xFFDCE5DC);
+     if((Boolean)r[5])iv.setImageResource(android.R.drawable.ic_media_play);
+     ex.execute(()->{try{Bitmap bm=getContentResolver().loadThumbnail(u,new android.util.Size(240,240),null);runOnUiThread(()->iv.setImageBitmap(bm));}catch(Exception e){}});
+     cell.addView(iv);TextView nm=tv(((Boolean)r[5]?"🎬 ":"🖼 ")+name,10,DARK,false);nm.setMaxLines(1);nm.setEllipsize(TextUtils.TruncateAt.END);cell.addView(nm);
+     cell.setOnClickListener(v->{if(selected.contains(u.toString())){selected.remove(u.toString());cell.setBackgroundColor(0);}else{selected.add(u.toString());cell.setBackgroundColor(GOLD);}hideBtn.setText("إخفاء المحدد ("+selected.size()+")");});
+     grid.addView(cell);}});});}
+ void importSelected(){List<Uri> uris=new ArrayList<>();for(String s:selected)uris.add(Uri.parse(s));
+  ProgressDialog pd=new ProgressDialog(this);pd.setTitle("جاري الإخفاء والتشفير");pd.setMessage("0 / "+uris.size());pd.setCancelable(false);pd.show();
+  ex.execute(()->{List<Uri> done=new ArrayList<>();List<String> errors=new ArrayList<>();int i=0;
+   for(Uri u:uris){i++;int fi=i;runOnUiThread(()->pd.setMessage(fi+" / "+uris.size()));
+    try{importOne(u);done.add(u);}catch(Exception e){errors.add((galleryMeta.containsKey(u.toString())?galleryMeta.get(u.toString())[0]:u.toString())+": "+(e.getMessage()==null?e.toString():e.getMessage()));}}
+   runOnUiThread(()->{pd.dismiss();
+    if(!errors.isEmpty())new AlertDialog.Builder(this).setTitle("فيه عناصر ما اتخفتش").setMessage(String.join("\n",errors)).setPositiveButton("تمام",null).show();
+    if(done.isEmpty()){toast("ما اتخفى أي عنصر");showGallery();return;}
+    pendingDelete=done;requestDelete(done);});});}
+ void requestDelete(List<Uri> uris){
+  if(Build.VERSION.SDK_INT>=30){try{suppressLock=true;
+    PendingIntent pi=MediaStore.createDeleteRequest(getContentResolver(),uris);
+    startIntentSenderForResult(pi.getIntentSender(),REQ_DELETE,null,0,0,0);return;}
+   catch(Exception e){suppressLock=false;}}
+  int gone=0;for(Uri u:uris){try{if(getContentResolver().delete(u,null,null)>0)gone++;}catch(Exception e){}}
+  verifyDeleted(gone);}
+ void verifyDeleted(int approved){ex.execute(()->{int gone=0,remain=0;for(Uri u:pendingDelete){
+    boolean exists=false;try(Cursor c=getContentResolver().query(u,new String[]{MediaStore.MediaColumns._ID},null,null,null)){exists=c!=null&&c.moveToFirst();}catch(Exception e){exists=false;}
+    if(exists)remain++;else gone++;}
+   int g=gone,r=remain;runOnUiThread(()->{suppressLock=false;
+    if(r==0)toast("اتخفى "+g+" عنصر واختفى من المعرض نهائياً ✅");
+    else new AlertDialog.Builder(this).setTitle("لسه في المعرض").setMessage("اتنقل للخزنة "+pendingDelete.size()+" عنصر، لكن "+r+" لسه ظاهر في المعرض لأن حذف الأصل ما اتوافقش عليه. اخفِه تاني ووافق على الحذف، أو احذف الأصل بنفسك من المعرض.").setPositiveButton("تمام",null).show();
+    showVault();});});}
+ protected void onActivityResult(int req,int res,Intent data){super.onActivityResult(req,res,data);
+  if(req==REQ_DELETE){verifyDeleted(res==RESULT_OK?pendingDelete.size():0);return;}
+  suppressLock=false;if(res!=RESULT_OK||data==null){if(vaultOpen)showVault();return;}
   if(req==REQ_IMPORT){List<Uri> uris=new ArrayList<>();if(data.getClipData()!=null)for(int i=0;i<data.getClipData().getItemCount();i++)uris.add(data.getClipData().getItemAt(i).getUri());else if(data.getData()!=null)uris.add(data.getData());
-   toast("جاري الإخفاء والتشفير…");ex.execute(()->{int ok=0;for(Uri u:uris){try{importOne(u);ok++;}catch(Exception e){}}int f=ok;runOnUiThread(()->{toast("اتخفى "+f+" عنصر من المعرض ✅");showVault();});});}
+   toast("جاري الإخفاء والتشفير…");ex.execute(()->{List<Uri> done=new ArrayList<>();List<String> errs=new ArrayList<>();for(Uri u:uris){try{importOne(u);done.add(u);}catch(Exception e){errs.add(String.valueOf(e.getMessage()));}}
+   runOnUiThread(()->{if(!errs.isEmpty())toast("فشل "+errs.size()+": "+errs.get(0));if(done.isEmpty())showVault();else{pendingDelete=done;requestDelete(done);}});});}
   else if(req==REQ_BACKUP){Uri u=data.getData();ex.execute(()->{try{JSONObject bk=new JSONObject();bk.put("app","mahfaza");bk.put("salt",sp.getString("salt",""));bk.put("meta",items);JSONObject files=new JSONObject();
     for(int i=0;i<items.length();i++){JSONObject o=items.optJSONObject(i);files.put(o.optString("file"),Base64.getEncoder().encodeToString(readAll(new File(vaultDir,o.optString("file")))));}
     bk.put("files",files);try(OutputStream out=getContentResolver().openOutputStream(u)){out.write(bk.toString().getBytes(StandardCharsets.UTF_8));}
@@ -137,16 +205,23 @@ public class MainActivity extends Activity{
     sp.edit().putString("salt",bk.optString("salt")).apply();items=bk.optJSONArray("meta");JSONObject files=bk.optJSONObject("files");
     Iterator<String> it=files.keys();while(it.hasNext()){String k=it.next();writeAll(new File(vaultDir,k),Base64.getDecoder().decode(files.optString(k)));}
     saveMeta();runOnUiThread(()->{toast("اتستعادت النسخة ✅");showVault();});}catch(Exception e){runOnUiThread(()->toast("ملف نسخة غير صالح"));}});}}
- void importOne(Uri u)throws Exception{String name="file",type=getContentResolver().getType(u);if(type==null)type="application/octet-stream";
-  try(Cursor c=getContentResolver().query(u,null,null,null,null)){if(c!=null&&c.moveToFirst()){int i=c.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(i>=0)name=c.getString(i);}}
-  ByteArrayOutputStream o=new ByteArrayOutputStream();try(InputStream in=getContentResolver().openInputStream(u)){byte[] b=new byte[65536];int n;while((n=in.read(b))>0)o.write(b,0,n);}
-  byte[] raw=o.toByteArray();String fn=UUID.randomUUID()+".enc";writeAll(new File(vaultDir,fn),crypt(raw,true,pin));
-  JSONObject it=new JSONObject();it.put("name",name);it.put("type",type);it.put("file",fn);it.put("size",raw.length);it.put("album",album.equals("الكل")?"عام":album);it.put("date",System.currentTimeMillis());items.put(it);saveMeta();
-  try{DocumentsContract.deleteDocument(getContentResolver(),u);}catch(Exception e){}}
+ void importOne(Uri u)throws Exception{String[] gm=galleryMeta.get(u.toString());
+  String name=gm!=null?gm[0]:"file",type=gm!=null?gm[1]:getContentResolver().getType(u);
+  if(type==null||!(type.startsWith("image/")||type.startsWith("video/")))throw new IOException("مش صورة ولا فيديو");
+  if(gm==null)try(Cursor c=getContentResolver().query(u,null,null,null,null)){if(c!=null&&c.moveToFirst()){int i=c.getColumnIndex(OpenableColumns.DISPLAY_NAME);if(i>=0&&c.getString(i)!=null)name=c.getString(i);}}
+  if(pin==null||pin.isEmpty())throw new IOException("الخزنة مقفولة، افتحها برقمك السري الأول");
+  String fn=UUID.randomUUID()+".enc";File dest=new File(vaultDir,fn);
+  long size=0;try(InputStream in=getContentResolver().openInputStream(u)){if(in==null)throw new IOException("مش قادر أقرأ الملف");
+   // count while encrypting via wrapper
+   final long[] cnt={0};InputStream counting=new FilterInputStream(in){public int read(byte[] b,int o,int l)throws IOException{int n=super.read(b,o,l);if(n>0)cnt[0]+=n;return n;}};
+   encryptStream(counting,dest,pin);size=cnt[0];}
+  catch(Exception e){dest.delete();throw e;}
+  if(size<=0||dest.length()<=2){dest.delete();throw new IOException("الملف فاضي أو ما اتنسخش");}
+  JSONObject it=new JSONObject();it.put("name",name);it.put("type",type);it.put("file",fn);it.put("size",size);it.put("album",album.equals("الكل")?"عام":album);it.put("date",System.currentTimeMillis());items.put(it);saveMeta();}
  // ---------- Update ----------
  void checkUpdate(boolean manual){try{HttpURLConnection c=(HttpURLConnection)new URL("https://moalkabo.github.io/mahfaza/version.json").openConnection();c.setConnectTimeout(8000);
    String s=new String(readAll(c.getInputStream()),StandardCharsets.UTF_8);JSONObject j=new JSONObject(s);
-   if(j.optInt("versionCode")>1){String url=j.optString("apk");runOnUiThread(()->new AlertDialog.Builder(this).setTitle("تحديث جديد "+j.optString("version")).setMessage("ينزّل ويتثبّت من داخل التطبيق.").setPositiveButton("حدّث الآن",(d,w)->downloadUpdate(url)).setNegativeButton("بعدين",null).show());}
+   if(j.optInt("versionCode")>2){String url=j.optString("apk");runOnUiThread(()->new AlertDialog.Builder(this).setTitle("تحديث جديد "+j.optString("version")).setMessage("ينزّل ويتثبّت من داخل التطبيق.").setPositiveButton("حدّث الآن",(d,w)->downloadUpdate(url)).setNegativeButton("بعدين",null).show());}
    else if(manual)runOnUiThread(()->toast("أنت على أحدث نسخة ✅"));
   }catch(Exception e){if(manual)runOnUiThread(()->toast("تعذر التحقق من التحديث"));}}
  byte[] readAll(InputStream in)throws Exception{ByteArrayOutputStream o=new ByteArrayOutputStream();byte[] b=new byte[65536];int n;while((n=in.read(b))>0)o.write(b,0,n);return o.toByteArray();}
